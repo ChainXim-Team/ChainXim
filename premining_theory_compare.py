@@ -247,6 +247,9 @@ def success_probability_with_premining(
 
 
 def load_chainxim_parameters(record: SimulationRecord) -> dict:
+    if record.parameters.get('premining_end_condition') == 'round':
+        raise ValueError('This comparison uses a post-height lead distribution. '
+                         'Do not apply it to ready-round results (z=0).')
     config_path = Path(record.parameters["config"])
     if not config_path.is_absolute():
         config_path = PROJECT_ROOT / config_path

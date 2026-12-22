@@ -23,7 +23,7 @@ from matplotlib import colors as mcolors
 import time
 
 from main import experiment as run_chainxim
-from theory_ly import theory_ly_curve
+from theory_attack_success_by_confirmation_time import attack_success_curve
 from util.figuretopaper import print_fig_to_paper
 
 context = getcontext()
@@ -132,12 +132,12 @@ def _compute_theory_guo_curve(
     return np.array(lb_cg, dtype=float).clip(0, 1)
 
 
-def _compute_theory_ly_curve(
+def _compute_attack_success_by_confirmation_time(
     alphas: np.ndarray,
     n_value: int,
     max_delay_rounds: int,
 ) -> np.ndarray:
-    return theory_ly_curve(
+    return attack_success_curve(
         alphas=alphas,
         n_confirm=int(n_value),
         max_delay_rounds=int(max_delay_rounds),
@@ -172,11 +172,11 @@ def _compute_guo_wrapper(alphas: np.ndarray, n_value: int, max_delay_rounds: int
     return curve
 
 
-def _compute_ly_wrapper(alphas: np.ndarray, n_value: int, max_delay_rounds: int) -> np.ndarray:
+def _compute_confirmation_time_wrapper(alphas: np.ndarray, n_value: int, max_delay_rounds: int) -> np.ndarray:
     t0 = time.perf_counter()
-    curve = _compute_theory_ly_curve(alphas, n_value, max_delay_rounds)
+    curve = _compute_attack_success_by_confirmation_time(alphas, n_value, max_delay_rounds)
     t1 = time.perf_counter()
-    print(f"Theory LY compute for max_delay={max_delay_rounds}: {t1-t0:.3f}s")
+    print(f"Confirmation-time model for max_delay={max_delay_rounds}: {t1-t0:.3f}s")
     return curve
 
 
@@ -185,7 +185,7 @@ def precompute_all_theory(alphas: np.ndarray, n_value: int, ng: int, max_delays:
     modelB = {}
     dis_bounds = {}
     guo = {}
-    ly = {}
+    confirmation_time = {}
 
     cpu_workers = max(1, min(len(tasks), cpu_count()))
 
@@ -210,10 +210,10 @@ def precompute_all_theory(alphas: np.ndarray, n_value: int, ng: int, max_delays:
             for d, res in zip(task_list, results):
                 out_dict[d] = res
 
-    def _run_ly_pool(task_list, out_dict):
+    def _run_confirmation_time_pool(task_list, out_dict):
         with Pool(processes=cpu_workers) as pool:
             args = [(alphas, n_value, d) for d in task_list]
-            results = pool.starmap(_compute_ly_wrapper, args)
+            results = pool.starmap(_compute_confirmation_time_wrapper, args)
             for d, res in zip(task_list, results):
                 out_dict[d] = res
 
@@ -221,12 +221,12 @@ def precompute_all_theory(alphas: np.ndarray, n_value: int, ng: int, max_delays:
     mb_dict = manager.dict()
     db_dict = manager.dict()
     guo_dict = manager.dict()
-    ly_dict = manager.dict()
+    confirmation_time_dict = manager.dict()
 
     p1 = Process(target=_run_modelB_pool, args=(tasks, mb_dict))
     p2 = Process(target=_run_dis_bounds_pool, args=(tasks, db_dict))
     p3 = Process(target=_run_guo_pool, args=(tasks, guo_dict))
-    p4 = Process(target=_run_ly_pool, args=(tasks, ly_dict))
+    p4 = Process(target=_run_confirmation_time_pool, args=(tasks, confirmation_time_dict))
 
     p1.start()
     p2.start()
@@ -242,9 +242,9 @@ def precompute_all_theory(alphas: np.ndarray, n_value: int, ng: int, max_delays:
         modelB[d] = np.array(mb_dict[d], dtype=float)
         dis_bounds[d] = tuple(db_dict[d])
         guo[d] = np.array(guo_dict[d], dtype=float)
-        ly[d] = np.array(ly_dict[d], dtype=float)
+        confirmation_time[d] = np.array(confirmation_time_dict[d], dtype=float)
 
-    return modelB, dis_bounds, guo, ly
+    return modelB, dis_bounds, guo, confirmation_time
 
 
 # 旧的定义，没有考虑多个轮次的情况，理论上只适用于区块延迟为单轮的情形
@@ -558,7 +558,7 @@ def plot_results(df: pd.DataFrame, output_dir: Path) -> list[Path]:
         # Precompute theory for all delays for this N
         all_delays = sorted({int(x) for x in subset["max_delay"].unique()})
         dense_alpha_arr = dense_alpha
-        modelB_map, dis_bounds_map, guo_map, ly_map = precompute_all_theory(dense_alpha_arr, n_value, NG_FIXED, all_delays)
+        modelB_map, dis_bounds_map, guo_map, confirmation_time_map = precompute_all_theory(dense_alpha_arr, n_value, NG_FIXED, all_delays)
         for group_idx, (max_delay, group) in enumerate(sorted(delay_groups, key=lambda x: x[0])):
             sorted_group = group.sort_values("actual_alpha")
             sim_values = sorted_group.dropna(subset=["simulation_success_rate"])
@@ -570,7 +570,7 @@ def plot_results(df: pd.DataFrame, output_dir: Path) -> list[Path]:
             sim_color = _adjust_lightness(delay_color, 0.9)
             theory_main_color = _adjust_lightness(delay_color, 1.05)
             theory_guo_color = _adjust_lightness(delay_color, 1.25)
-            theory_ly_color = _adjust_lightness(delay_color, 0.65)
+            confirmation_time_color = _adjust_lightness(delay_color, 0.65)
             theory_fill_color = _adjust_lightness(delay_color, 1.45)
 
             ax.plot(
@@ -586,7 +586,7 @@ def plot_results(df: pd.DataFrame, output_dir: Path) -> list[Path]:
             theory_curve = modelB_map[int(max_delay)]
             dis_lower, dis_upper = dis_bounds_map[int(max_delay)]
             guo_curve = guo_map[int(max_delay)]
-            ly_curve = ly_map[int(max_delay)]
+            confirmation_time_values = confirmation_time_map[int(max_delay)]
 
             ax.fill_between(
                 dense_alpha,
@@ -615,9 +615,9 @@ def plot_results(df: pd.DataFrame, output_dir: Path) -> list[Path]:
 
             ax.plot(
                 dense_alpha,
-                ly_curve,
+                confirmation_time_values,
                 linestyle=":",
-                color=theory_ly_color,
+                color=confirmation_time_color,
                 linewidth=1.7,
             )
 
@@ -633,7 +633,7 @@ def plot_results(df: pd.DataFrame, output_dir: Path) -> list[Path]:
             plt.Line2D([0], [0], color='grey', linestyle='-', label='Theory CXN'),
             Patch(facecolor='grey', edgecolor='grey', alpha=0.15, label='Theo CXN Bounds'),
             plt.Line2D([0], [0], color='grey', linestyle='--', label='Theo Guo'),
-            plt.Line2D([0], [0], color='grey', linestyle=':', label='Theory LY')
+            plt.Line2D([0], [0], color='grey', linestyle=':', label='Confirmation-time model')
         ]
         for group_idx, (max_delay, _) in enumerate(sorted(delay_groups, key=lambda x: x[0])):
             marker = PLOT_MARKERS[group_idx % len(PLOT_MARKERS)]

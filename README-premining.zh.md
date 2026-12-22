@@ -1,11 +1,23 @@
 # Premining 使用说明
 
+安装 `requirements.txt` 中的依赖后，直接运行 `main.py`。常用参数集中在 `system_config.ini`。
+
+- 在 `[AttackSettings]` 中，`premining_start_height=0` 表示从创世块开始预挖矿。`premining_end_condition='round'` 和 `premining_target_round=2000` 表示在第 2000 轮末检查网络。
+- 默认有 100 名等算力矿工，其中 15 名为攻击者。按每轮 0.2 秒计算，平均 65 轮出块对应 13 秒，传播延迟 10 轮对应 2 秒。`N=5` 表示目标块加 5 个后继块，共 6 次确认。`Ng=50`。
+- 在 `[PreminingBatch]` 中，`trials=1` 时使用随机种子运行一次。默认摘要为 `Results/single_R2000/latest.json`，相同轮次再次运行会更新摘要。设置 `trials>1` 即可批量运行。
+
+第 R 轮所有矿工挖矿并处理完网络传播后，检查是否仍有诚实区块未送达其他诚实矿工，包括分叉块。若有，放弃整条预挖历史，换种子从创世块开始，仍在第 R 轮检查。作废路径不进入成功、失败或领先量分布。连续 1000 次拒绝、运行超限或其他异常均报错，不当作攻击失败。默认网络为 DeterPropNetwork。
+
+批量记录中的 `seed` 是初始种子，`warmup_rejections` 是本次有效攻击之前的作废次数，`accepted_seed` 是最终路径使用的种子，`end_round` 和 `end_height` 分别记录实际轮次及高度。复现时使用原始 seed。每次重试使用 seed + 重试次数 × 2³²，同时将路径种子写入创世块内容，避免固定矿工编号下重复相同的 PoW 轨迹。
+
+检查轮次按 ChainXim 的仿真轮数计量。旧理论比较脚本仅适用于高度模式。
+
 Premining 是双花攻击正式开始前的私有挖矿阶段。攻击者提前维护一条私有链，希望在双花目标出现时获得领先优势。
 
 当前功能仅用于 `DoubleSpending`，支持：
 
 - 单次仿真中的高度结束模式和轮次结束模式；
-- `main.py` 内直接配置的固定高度批量试验；
+- 通过 `system_config.ini` 配置的轮次或高度批量试验；
 - 每次攻击的成功/失败结果和 premining 结束 lead 统计；
 - 多个参数组以及多个独立 `main.py` 进程并行运行。
 
@@ -46,14 +58,14 @@ Premining 是双花攻击正式开始前的私有挖矿阶段。攻击者提前�
 
 - 先记录当前诚实链头和 premining lead；
 - 攻击者不会停止挖矿，而是继续维护私有链；
-- 目标轮次之后产生的第一个诚实区块成为双花目标；
+- 在当前诚实链上选取目标轮次之后产生的第一个诚实区块，允许旧边界块被同高度分叉替换；
 - 时间戳仍等于目标轮次的区块属于结束边界，不作为目标。
 
 ## 二、单次仿真配置
 
 ### 1. 在 `system_config.ini` 中配置
 
-在 `[AttackSettings]` 中设置：
+改用旧高度模式时，在 `[AttackSettings]` 中设置：
 
 ```ini
 attack_type = DoubleSpending
@@ -68,9 +80,9 @@ attack_arg = {'Ng': 20,
 
 | 参数 | 说明 |
 | --- | --- |
-| `premining_enabled` | 是否启用 premining，默认 `False` |
+| `premining_enabled` | 本包已开启 premining，省略该键时关闭 |
 | `premining_start_height` | 攻击者观察到该诚实链高度后开始 premining |
-| `premining_end_condition` | `height` 或 `round`，默认 `height` |
+| `premining_end_condition` | `height` 或 `round`，默认 `round` |
 | `premining_target_height` | 高度模式的目标高度，必须不小于开始高度 |
 | `premining_target_round` | 轮次模式的结束轮次 |
 | `Ng` | 攻击链允许落后的最大区块数 |
@@ -82,7 +94,7 @@ attack_arg = {'Ng': 20,
 attack_type = DoubleSpending
 attack_arg = {'Ng': 20,
               'premining_enabled': True,
-              'premining_start_height': 3,
+              'premining_start_height': 0,
               'premining_end_condition': 'round',
               'premining_target_round': 2000}
 ```
@@ -123,7 +135,7 @@ python main.py `
   --seed 10000
 ```
 
-重要：只有把 `main.py` 顶部 `PREMINING_DOUBLE_SPENDING_TEST['enabled']` 设置为 `False` 后，普通单次仿真命令和 `--premining-test-config` 才会执行。内置批量配置的检查发生在这两个入口之前。
+附带命令行参数时，程序使用相应的命令行设置。
 
 ### 3. 单次结果
 
@@ -137,7 +149,7 @@ python main.py `
 
 
 
-## 三、在 `main.py` 中直接运行固定高度批量试验
+## 三、在 `main.py` 中直接运行批量试验
 
 批量入口是：
 
@@ -149,61 +161,15 @@ premining_double_spending_attack(...)
 
 1. 启动一个全新的 `main.py` 子进程；
 2. 使用独立种子；
-3. 强制使用 `DoubleSpending`、开启 premining 并采用高度结束模式；
+3. 使用 `DoubleSpending` 并开启 premining，默认在指定轮次筛选；
 4. 在恰好一次攻击成功或失败后结束；
 5. 立即把结果追加到该攻击者数量对应的 TXT 文件。
 
-### 当前内置配置
+### 批量配置
 
-`main.py` 顶部当前配置为：
+在 `system_config.ini` 的 `[PreminingBatch]` 中把 `trials` 改为大于 1 的次数。`max_workers` 控制并发数，`seed` 指定首个试验的初始种子。每批在 `Results/premining_batches` 下创建独立目录，保存配置快照和逐次记录。重跑同一配置会复用种子序列，如需追加独立样本，请使用不重叠的种子区间。
 
-```python
-PREMINING_DOUBLE_SPENDING_TEST = {
-    'enabled': True,
-    'max_workers': 4,
-    'output_dir': 'Results/premining_parallel',
-    'config': 'system_config.ini',
-    'keep_run_results': False,
-    'defaults': {
-        'trials': 5000,
-        'seed': 10000,
-        'honest_num': 10,
-        'start_height': 1,
-        'attack_height': 30,
-        'Ng': 20,
-        'N': 3,
-        'total_round': 500000,
-    },
-    'parameter_sets': [
-        {'adver_num': 4},
-        {'adver_num': 5},
-        {'adver_num': 6},
-        {'adver_num': 7},
-    ],
-}
-```
-
-直接运行：
-
-```powershell
-python main.py
-```
-
-当前配置固定 10 个诚实矿工，只改变攻击者数量。对应的总矿工数自动设置为 14、15、16、17。每组执行 5000 次试验，并使用相同的种子序列 `10000～14999`。
-
-### 批量控制参数
-
-| 参数 | 说明 |
-| --- | --- |
-| `enabled` | 为 `True` 时，运行 `python main.py` 会直接进入该批量试验 |
-| `max_workers` | 同时运行的最大 `main.py` 子进程数，不是总试验数 |
-| `output_dir` | 各组 TXT 统计文件的目录 |
-| `config` | 默认 `system_config.ini` 路径 |
-| `keep_run_results` | 是否保留每次子进程的运行目录；默认 `False`，使用完即删除 |
-| `defaults` | 所有参数组共享的默认值 |
-| `parameter_sets` | 各参数组覆盖默认值的部分 |
-
-`max_workers=4` 表示最多同时运行四个试验。四组参数不会各自获得四个进程；所有组的任务共同使用这个并发池。
+以下参数仅供可选的 JSON 多参数接口使用。
 
 ### 每个参数组支持的主要参数
 
@@ -214,8 +180,9 @@ python main.py
 | `seed` | 第一轮试验的种子；第 `i` 次使用 `seed+i-1` |
 | `honest_num` | 固定诚实矿工数；总矿工数自动设为 `honest_num+adver_num` |
 | `miner_num` | 固定总矿工数；诚实矿工数为 `miner_num-adver_num` |
-| `attack_height` | 必填的攻击高度；也可使用 `premining_target_height` |
-| `start_height` | 开始高度，默认 1；也可使用 `premining_start_height` |
+| `premining_target_round` | 轮次模式的检查轮，默认 2000 |
+| `attack_height` | 显式设置 `premining_end_condition='height'` 时必填，也可使用 `premining_target_height` |
+| `start_height` | 开始高度，默认 0；也可使用 `premining_start_height` |
 | `Ng` | 双花失败边界；小写 `ng` 也是兼容别名 |
 | `N` | 交易确认深度 |
 | `total_round` | 单次试验允许的最大轮数 |
@@ -298,14 +265,4 @@ trial 5000 -> seed 14999
 
 ## 五、TXT 记录文件
 
-每个攻击者数量对应一个文件，例如：
-
-```text
-Results/premining_parallel/adver_4.txt
-Results/premining_parallel/adver_5.txt
-Results/premining_parallel/adver_6.txt
-Results/premining_parallel/adver_7.txt
-```
-
-
-
+每个攻击者数量对应一个文件，例如 adver_15.txt。

@@ -21,6 +21,28 @@ logger = logging.getLogger(__name__)
 
 MAX_INT = 2**32-1
 
+
+class PendingHonestBlock(Exception):
+    """Reject only this warm-up. No attack has started or been scored."""
+
+
+def has_pending_honest_block(net, honest_ids):
+    """Check delivery to honest miners, including simultaneous and stale blocks."""
+    if not isinstance(net, (network.DeterPropNetwork, network.StochPropNetwork,
+                            network.LockstepNetwork)):
+        raise NotImplementedError('Round-mode readiness requires a supported broadcast network')
+    for packet in [*net.network_tape, *getattr(net, 'pending_tape', ())]:
+        block = packet.payload
+        if isinstance(block, BlockCarrier):
+            block = block.get_block()
+        if isinstance(block, Block) and not block.isAdversaryBlock:
+            # The creator already knows its own block even when it is omitted
+            # from DeterPropNetwork's list of recipients.
+            recipients = getattr(packet, 'received_miners', ())
+            if any(i != packet.source and i not in recipients for i in honest_ids):
+                return True
+    return False
+
 class Environment(object):
 
     def __init__(self,  attack_param: dict = None,
@@ -313,6 +335,11 @@ class Environment(object):
                 and self.adversary.get_attack_type_name() == 'DoubleSpending'):
             max_attack_attempts = 1
 
+        attack = self.adversary.get_attack_type()
+        probe = getattr(attack, 'probe_round', None)
+        if probe is not None and (probe >= num_rounds or not self.adversary.get_adver_num()
+                                  or not self.honest_miner_ids):
+            raise ValueError('Round mode needs honest and adversarial miners and total_round > probe')
         ## 开始循环
         t_0 = time.time() # 记录起始时间
         cached_height = self.global_chain.get_height()
@@ -351,6 +378,12 @@ class Environment(object):
                 #         if not miner._isAdversary:
                 #             miner._NIC.clear_forward_buffer() # 防止当轮出的块又超过攻击链？
                 self.network.diffuse(round)
+                if round == probe:
+                    if has_pending_honest_block(self.network, self.honest_miner_ids):
+                        raise PendingHonestBlock(round)
+                    tip = max((self.miners[i].consensus.local_chain.last_block
+                               for i in self.honest_miner_ids), key=lambda block: block.height)
+                    attack.finish_ready_round(round, tip)
                 if self.adversary.get_attack_type_name() == 'DoubleSpending' and self.adversary.get_attack_type()._attack_success_detect:
                     adver_chain:Chain = self.adversary.get_attack_type().adver_chain
                     adver_last_block = adver_chain.last_block
@@ -510,6 +543,11 @@ class Environment(object):
                 break
             last_block_iter = last_block_iter.parentblock
 
+        # A fixed time can precede height 3. The legacy H3 latency statistic
+        # is then unavailable even when the actual attack completed normally.
+        if (getattr(self.adversary.get_attack_type(), 'probe_round', None) is not None
+                and (fork_block is None or block_confirming_fork_block is None)):
+            return None
         assert fork_block is not None, "Fork block not found at the specified attack initial height."
         assert block_confirming_fork_block is not None, "Block confirming the fork block not found at the specified height."
         # print(block_confirming_fork_block.name, block_confirming_fork_block.get_height(), block_confirming_fork_block.blockhead.timestamp)

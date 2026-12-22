@@ -276,7 +276,7 @@ def overall_success_total(
     return clamp01(total_attack_prob)
 
 
-def theory_ly_single_alpha(
+def attack_success_single_alpha(
     alpha: float,
     n_confirm: int,
     max_delay_rounds: int,
@@ -314,7 +314,7 @@ def theory_ly_single_alpha(
     )
 
 
-def theory_ly_curve(
+def attack_success_curve(
     alphas: Iterable[float],
     n_confirm: int,
     max_delay_rounds: int,
@@ -324,7 +324,7 @@ def theory_ly_curve(
     eps: float = 1e-8,
 ) -> np.ndarray:
     vals = [
-        theory_ly_single_alpha(
+        attack_success_single_alpha(
             alpha=float(alpha),
             n_confirm=int(n_confirm),
             max_delay_rounds=int(max_delay_rounds),

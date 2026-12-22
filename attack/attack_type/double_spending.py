@@ -37,7 +37,7 @@ class DoubleSpending(aa.AttackType):
         # It deliberately has a different base block from the block that is
         # eventually attacked (self._fork_block).
         self._premining_enabled = False
-        self._premining_end_condition = 'height'
+        self._premining_end_condition = 'round'
         self._premining_target_height = None
         self._premining_target_round = None
         self._premining_start_height = None
@@ -60,15 +60,17 @@ class DoubleSpending(aa.AttackType):
         attack_arg = attack_arg or {}
         self._premining_enabled = bool(attack_arg.get('premining_enabled', False))
         self._premining_end_condition = str(
-            attack_arg.get('premining_end_condition', 'height')
+            attack_arg.get('premining_end_condition', 'round')
         ).lower()
         if self._premining_end_condition not in ('height', 'round'):
             raise ValueError("premining_end_condition must be 'height' or 'round'")
         self._premining_start_height = int(
-            attack_arg.get('premining_start_height', global_var.get_attack_initial_height())
+            attack_arg.get('premining_start_height', 0)
         )
+        if self._premining_start_height < 0:
+            raise ValueError('premining_start_height must be nonnegative')
         self._premining_target_height = attack_arg.get('premining_target_height')
-        self._premining_target_round = attack_arg.get('premining_target_round')
+        self._premining_target_round = attack_arg.get('premining_target_round', 2000)
         if self._premining_target_height is not None:
             self._premining_target_height = int(self._premining_target_height)
         if self._premining_target_round is not None:
@@ -79,8 +81,8 @@ class DoubleSpending(aa.AttackType):
                     raise ValueError('premining_target_height is required for height mode')
                 if self._premining_target_height < self._premining_start_height:
                     raise ValueError('premining_target_height must be >= premining_start_height')
-            elif self._premining_target_round is None:
-                raise ValueError('premining_target_round is required for round mode')
+            elif self._premining_target_round is None or self._premining_target_round < 1:
+                raise ValueError('premining_target_round must be a positive integer')
             self._phase = 'PREMINING'
 
     def should_publish_adver_chain(self):
@@ -95,33 +97,19 @@ class DoubleSpending(aa.AttackType):
         return cur if cur is not None and cur.get_height() == height else None
 
     def _first_block_after_premining_end(self):
-        """Find the first honest block produced after the end round.
-
-        The attacker may execute before honest miners in the round in which
-        round-mode pre-mining ends. Blocks stamped with that same round still
-        belong to the pre-mining boundary; the first block with a later round
-        is the DoubleSpending target.
-        """
-        if self._premining_end_tip_hash is None:
-            return None
-        path = []
+        """Use the time boundary even if a sibling replaced the old tip."""
         cur = self.honest_chain.get_last_block()
-        while cur is not None and cur.blockhash != self._premining_end_tip_hash:
-            path.append(cur)
+        target = None
+        while cur is not None and cur.blockhead.timestamp > self._premining_end_round:
+            if not cur.isAdversaryBlock:
+                target = cur
             cur = cur.parentblock
-        if cur is None or not path:
-            return None
-        for candidate in reversed(path):
-            timestamp = getattr(candidate.blockhead, 'timestamp', None)
-            if (self._premining_end_round is None
-                    or timestamp is None
-                    or timestamp > self._premining_end_round):
-                return candidate
-        # All newly observed blocks were produced in the ending round. They
-        # form the boundary tip, not the target, so advance the snapshot.
-        newest = path[0]
-        self._premining_end_tip_hash = newest.blockhash
-        self._premining_end_height = newest.get_height()
+        return target
+
+    @property
+    def probe_round(self):
+        if self._premining_enabled and self._premining_end_condition == 'round':
+            return self._premining_target_round
         return None
 
     def _start_premining_if_ready(self, honest_height):
@@ -156,10 +144,14 @@ class DoubleSpending(aa.AttackType):
         )
         return True
 
-    def _finish_premining_by_round(self, round):
-        # Round mode ends at the current honest tip. The attacker immediately
-        # keeps mining, while the first honest block after this tip becomes
-        # the double-spending target.
+    def finish_ready_round(self, round, honest_tip):
+        """Called once by Environment after mining and network diffusion."""
+        if self._phase != 'PREMINING' or round != self.probe_round:
+            raise RuntimeError('Unexpected pre-mining boundary')
+        # Include a boundary-round block even if the attacker ran first.
+        self.honest_chain.add_block_forcibly(honest_tip)
+        if self.adver_chain.get_height() < self.honest_chain.get_height():
+            self.behavior.adopt(honest_chain=self.honest_chain, adver_chain=self.adver_chain)
         self._premining_end_tip_hash = self.honest_chain.get_last_block().blockhash
         self._premining_end_height = self.honest_chain.get_height()
         self._premining_end_round = round
@@ -221,13 +213,10 @@ class DoubleSpending(aa.AttackType):
 
         honest_height = self.honest_chain.last_block.get_height()
         if self._premining_enabled:
-            # Before the configured start height the attacker does not mine.
-            if honest_height < self._premining_start_height:
-                return
-
-            self._start_premining_if_ready(honest_height)
-
             if self._phase == 'PREMINING':
+                if honest_height < self._premining_start_height:
+                    return
+                self._start_premining_if_ready(honest_height)
                 # At the beginning of every pre-mining round, the attacker adopts the honest chain whenever its private chain
                 # is behind.  The end-condition check and private mining must use the post-adoption height.
                 adver_height = self.adver_chain.last_block.get_height()
@@ -244,16 +233,8 @@ class DoubleSpending(aa.AttackType):
                     else:
                         self._execute_private_mining(round, mine_input, current_miner)
                         return
-                elif round >= self._premining_target_round:
-                    self._finish_premining_by_round(round)
                 else:
-                    self._execute_private_mining(round, mine_input, current_miner)
-                    return
-
-                # In round mode this phase transition happens immediately at
-                # the target round. The attacker still mines in this call;
-                # it never idles while waiting for the first honest target.
-                if self._phase == 'DOUBLE_SPENDING_PENDING_TARGET':
+                    # The probe is performed after *all* miners and diffuse().
                     self._execute_private_mining(round, mine_input, current_miner)
                     return
 
@@ -431,7 +412,9 @@ class DoubleSpending(aa.AttackType):
                 }
         if self._premining_enabled:
             result.update({
+                'Premining Start Height': self._premining_start_height,
                 'Premining End Condition': self._premining_end_condition,
+                'Premining End Round': self._premining_end_round,
                 'Premining Max Lead': self._premining_max_lead,
                 'Premining End Height': self._premining_end_height,
                 'Premining End Lead': self._premining_end_lead,

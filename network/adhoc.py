@@ -15,7 +15,6 @@ import networkx as nx
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-sys.path.append("E:\Files\gitspace\\chain-xim")
 
 import errors
 import global_var

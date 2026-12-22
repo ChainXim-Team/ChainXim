@@ -1,4 +1,5 @@
 
+import ast
 import random
 
 import configparser
@@ -15,50 +16,41 @@ from pathlib import Path
 import numpy as np
 from typing import Optional
 import global_var
-from environment import Environment
+from environment import Environment, PendingHonestBlock
+from probe_time import probe_round
 
 
-# ---------------------------------------------------------------------------
-# Pre-mining DoubleSpending batch test configuration
-#
-# Set ``enabled`` to True, edit the parameter sets below, and run:
-#     python main.py
-# Each parameter set writes to a different TXT file under ``output_dir``.
-# ``max_workers`` is the maximum number of main.py processes running at once.
-# ---------------------------------------------------------------------------
-PREMINING_DOUBLE_SPENDING_TEST = {
-    'enabled': True,
-    'max_workers': 4,
-    'output_dir': 'Results/premining_parallel',
-    'config': 'system_config.ini',
-    'keep_run_results': False,
-    'defaults': {
-        'trials': 5000,
-        'seed': 10000,
-        # Keep the honest side fixed. miner_num is calculated automatically
-        # as honest_num + adver_num for every parameter set.
-        'honest_num': 10,
-        'start_height': 1,
-        'attack_height': 30,
-        'Ng': 20,
-        'N': 3,
-        'total_round': 500000,
-    },
-    'parameter_sets': [
-        {
-            'adver_num': 4,
-        },
-        {
-            'adver_num': 5,
-        },
-        {
-            'adver_num': 6,
-        },
-        {
-            'adver_num': 7,
-        },
-    ],
-}
+def read_ini(path):
+    cfg = configparser.ConfigParser()
+    cfg.optionxform = str
+    with open(path, encoding='utf-8-sig') as stream:
+        cfg.read_file(stream)
+    return cfg
+
+
+def run_ini_batch(path):
+    """Use only the active INI when launched from the IDE without arguments."""
+    cfg = read_ini(path)
+    trials = cfg.getint('PreminingBatch', 'trials', fallback=1)
+    if trials < 1:
+        raise ValueError('trials must be positive')
+    if trials == 1:
+        return None
+    attack = cfg['AttackSettings']
+    settings = ast.literal_eval(attack.get('attack_arg', '{}'))
+    if attack.get('attack_type') != 'DoubleSpending' or not settings.get('premining_enabled'):
+        raise ValueError('Batch mode requires DoubleSpending with pre-mining enabled')
+    case = dict(trials=trials, seed=cfg.getint('PreminingBatch', 'seed'),
+                adver_num=attack.getint('adver_num'),
+                miner_num=cfg.getint('EnvironmentSettings', 'miner_num'))
+    output = Path('Results') / 'premining_batches'
+    output.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=output))
+    snapshot = folder / 'system_config.ini'
+    snapshot.write_bytes(Path(path).read_bytes())
+    return premining_double_spending_attack(
+        [case], max_workers=cfg.getint('PreminingBatch', 'max_workers'),
+        output_dir=folder, default_config=snapshot.resolve())
 
 
 def get_time(f):
@@ -103,9 +95,7 @@ def config_log(env_config:dict):
 def parse_config(**args):
     '''配置环境'''
     # 读取配置文件
-    config = configparser.ConfigParser()
-    config.optionxform = lambda option: option
-    config.read(args.get('config'),encoding='utf-8')
+    config = read_ini(args.get('config'))
     env_config = dict(config['EnvironmentSettings'])
     #设置全局变量
     miner_num = args.get('miner_num') or int(env_config['miner_num'])
@@ -263,7 +253,19 @@ def parse_config(**args):
     }
 
     # 生成环境
-    genesis_blockheadextra = args.get('genesis_blockheadextra') or {}
+    genesis_blockheadextra = dict(args.get('genesis_blockheadextra') or {})
+    # PoW hashes are deterministic for fixed miner, input, nonce and parent.
+    # Give each round-mode path its own genesis, including retries with fixed IDs.
+    effective = attack_param['attack_arg']
+    if (attack_param['attack_type'] == 'DoubleSpending' and effective.get('premining_enabled')
+            and effective.get('premining_end_condition', 'round').lower() == 'round'
+            and '_path_seed' in args):
+        effective['premining_target_round'] = probe_round(
+            effective.get('premining_target_round', 2000),
+            args['_path_seed'] & 0xffffffff,
+            int(args.get('total_round') or env_config['total_round']))
+        genesis_blockheadextra['content'] = (genesis_blockheadextra.get('content', b'')
+                                            + args['_path_seed'].to_bytes(16, 'little'))
     genesis_blockextra = args.get('genesis_blockextra') or {}
 
     Z = Environment(attack_param, consensus_param, network_param,
@@ -284,17 +286,52 @@ def parse_config(**args):
     }
     return Z, runtime_configurations
 
+def run_valid_trial(**args):
+    """Each rejected path starts again at genesis, with the same probe round."""
+    seed = args.get('seed')
+    if seed is None:
+        seed = random.getrandbits(32)
+    if not 0 <= seed < 2**32:
+        raise ValueError('Each trial seed must be in [0, 2**32)')
+    runner = run if args.get('no_save_results') else run_with_timing
+    for rejected in range(1000):
+        path_seed = seed + (rejected << 32)
+        random.seed(path_seed)
+        np.random.seed(seed if not rejected else np.random.SeedSequence(path_seed).generate_state(1))
+        attempt = dict(args)
+        if rejected:
+            attempt['result_path'] = trial_root / f'retry_{rejected:03d}'
+        env, config = parse_config(_path_seed=path_seed, **attempt)
+        if not rejected:
+            trial_root = global_var.get_result_path()
+        try:
+            stats = runner(env, **config)
+        except PendingHonestBlock as exc:
+            print(f'REJECT pending honest block at round={exc} seed={path_seed}')
+            continue
+        if getattr(env.adversary.get_attack_type(), 'probe_round', None) is not None:
+            if stats.get('Attack times') != 1:
+                raise RuntimeError('Round-mode trial ended before one attack completed')
+            stats['Warmup Rejections'] = rejected
+            stats['Accepted Seed'] = path_seed
+            print(f"READY round={stats['Premining End Round']} height={stats['Premining End Height']} "
+                  f"lead={stats['Premining End Lead']} rejected={rejected} seed={path_seed}")
+        return stats
+    raise RuntimeError(f'1000 warm-ups rejected for seed {seed}, no attack counted')
+
+
 def main(**args):
     '''主程序'''
-    env, runtime_configurations = parse_config(**args)
-    if args.get('no_save_results'):
-        stats = run(env, **runtime_configurations)
-    else:
-        stats = run_with_timing(env, **runtime_configurations)
+    stats = run_valid_trial(**args)
 
     # Give subprocess-based experiments a stable, machine-readable result.
     # The regular evaluation output is intentionally left unchanged.
     if result_summary := args.get('result_summary'):
+        if args.get('_single_default'):
+            probe = stats.get('Premining End Round')
+            tag = f'R{probe}' if 'Accepted Seed' in stats else 'other'
+            result_summary = Path('Results') / f'single_{tag}' / 'latest.json'
+            print('Saving:', result_summary.resolve())
         result_summary = Path(result_summary)
         result_summary.parent.mkdir(parents=True, exist_ok=True)
         summary = {
@@ -302,7 +339,12 @@ def main(**args):
             'attack_fail': int(stats.get('attack_fail', 0)),
             'attack_times': int(stats.get('Attack times', 0)),
             'total_round': int(stats.get('total_round', 0)),
+            'premining_start_height': stats.get('Premining Start Height'),
             'premining_end_lead': stats.get('Premining End Lead'),
+            'premining_end_round': stats.get('Premining End Round'),
+            'premining_end_height': stats.get('Premining End Height'),
+            'warmup_rejections': stats.get('Warmup Rejections', 0),
+            'accepted_seed': stats.get('Accepted Seed', args.get('seed')),
         }
         with result_summary.open('w', encoding='utf-8') as result_file:
             json.dump(summary, result_file, ensure_ascii=False, indent=2)
@@ -331,12 +373,7 @@ def experiment(trail_num, seed:Optional[int] = None, **args):
         if result_path:
             args['result_path'] = result_path / f'trail_{trail_idx}' # 每次仿真结果输出到不同的文件夹，避免文件被覆盖
 
-        random.seed(cur_seed)
-        np.random.seed(cur_seed)
-
-        env, runtime_configurations = parse_config(**args)
-        runtime_configurations['stop_condition'].update({'max_attack_attempts': 1}) # 攻击一次即停止仿真
-        stats = run(env, **runtime_configurations)
+        stats = run_valid_trial(**dict(args, seed=cur_seed, no_save_results=True))
 
         for key, value in stats.items():
             # 只处理可平均的数值类型
@@ -449,16 +486,27 @@ def _prepare_premining_case(raw_case: dict, defaults: dict,
     if trials <= 0:
         raise ValueError('trials must be a positive integer')
 
-    attack_height = case.pop(
-        'attack_height', case.get('premining_target_height')
-    )
-    if attack_height is None:
-        raise ValueError('Each parameter set requires attack_height')
-    attack_height = int(attack_height)
+    config_value = Path(case.get('config') or default_config).resolve()
+    ini = read_ini(config_value)
+    settings = ast.literal_eval(ini.get('AttackSettings', 'attack_arg', fallback='{}')) or {}
+    for key in ('premining_target_height', 'premining_target_round',
+                'premining_end_condition', 'premining_start_height'):
+        if key in settings:
+            case.setdefault(key, settings[key])
+    attack_height = case.pop('attack_height', case.get('premining_target_height'))
+    mode = str(case.get('premining_end_condition', 'round')).lower()
+    if mode not in ('round', 'height'):
+        raise ValueError('Expected round or height')
+    if mode == 'height':
+        if attack_height is None:
+            raise ValueError('Height mode requires attack_height')
+        attack_height = int(attack_height)
+        case['premining_target_height'] = attack_height
+    # In round mode an omitted probe inherits the INI value in parse_config.
     start_height = int(case.pop(
-        'start_height', case.get('premining_start_height', 1)
+        'start_height', case.get('premining_start_height', 0)
     ))
-    if attack_height < 0 or start_height < 0 or start_height > attack_height:
+    if start_height < 0 or (mode == 'height' and start_height > attack_height):
         raise ValueError(
             f'Invalid height range: start_height={start_height}, '
             f'attack_height={attack_height}'
@@ -478,8 +526,8 @@ def _prepare_premining_case(raw_case: dict, defaults: dict,
         case['target'] = f'{target_bin:0>64X}'
 
     seed = int(case.pop('seed', 0))
-    if seed < 0:
-        raise ValueError('seed must be a non-negative integer')
+    if seed < 0 or seed + trials > 2**32:
+        raise ValueError('Trial seeds must fit in 32 bits')
 
     case.pop('name', None)
     case.pop('record_file', None)
@@ -508,20 +556,12 @@ def _prepare_premining_case(raw_case: dict, defaults: dict,
     case_name = f'adver_{adver_num}'
     record_file = (output_dir / f'adver_{adver_num}.txt').resolve()
 
-    config_value = Path(case.get('config') or default_config)
-    if not config_value.is_absolute():
-        config_value = Path.cwd() / config_value
-    config_value = config_value.resolve()
-    if not config_value.is_file():
-        raise FileNotFoundError(f'Configuration file not found: {config_value}')
-
     case.update({
         'config': str(config_value),
         'attack_type': 'DoubleSpending',
         'attack_arg': attack_arg,
         'premining_enabled': True,
-        'premining_end_condition': 'height',
-        'premining_target_height': attack_height,
+        'premining_end_condition': mode,
         'premining_start_height': start_height,
     })
     case.pop('result_path', None)
@@ -543,7 +583,7 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
         max_workers: int = 1, output_dir='Results/premining_double_spending',
         default_config='system_config.ini', defaults: Optional[dict] = None,
         keep_run_results: bool = False) -> dict:
-    """Run fixed-height pre-mining DoubleSpending parameter sets in parallel.
+    """Run pre-mining DoubleSpending parameter sets in parallel.
 
     Each trial starts a fresh ``main.py`` process and stops after exactly one
     completed attack. Every parameter set owns one TXT record file. Results
@@ -587,13 +627,15 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
             f"trials_requested={item['trials']}\n"
             f"parameters={json.dumps(display_args, ensure_ascii=False, sort_keys=True)}\n"
             '\n'
-            'trial seed result premining_end_lead successes failures errors completed success_rate\n',
+            'trial seed result premining_end_lead successes failures errors completed success_rate '
+            'warmup_rejections accepted_seed end_round end_height\n',
             encoding='utf-8', newline='\n'
         )
         states[item['name']] = {
             'successes': 0,
             'failures': 0,
             'errors': 0,
+            'rejections': 0,
             'lead_counts': {},
             'remaining': item['trials'],
             'record_file': item['record_file'],
@@ -629,6 +671,7 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
                 state = states[job['case_name']]
                 try:
                     result = future.result()
+                    state['rejections'] += result['warmup_rejections']
                     outcome = result['outcome']
                     if outcome == 'SUCCESS':
                         state['successes'] += 1
@@ -640,6 +683,7 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
                     )
                     error_text = ''
                 except Exception as exc:
+                    result = {}
                     outcome = 'ERROR'
                     end_lead = None
                     state['errors'] += 1
@@ -656,7 +700,9 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
                     f"{job['trial']} {job['seed']} {outcome} "
                     f"{end_lead if end_lead is not None else '-'} "
                     f"{state['successes']} {state['failures']} {state['errors']} "
-                    f'{completed_attacks} {success_rate:.6%}'
+                    f'{completed_attacks} {success_rate:.6%} '
+                    f"{result.get('warmup_rejections', '-')} {result.get('accepted_seed', '-')} "
+                    f"{result.get('premining_end_round') or '-'} {result.get('premining_end_height', '-')}"
                     + (f' error={error_text}' if error_text else '')
                 )
                 print(
@@ -668,6 +714,8 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
                 if state['remaining'] == 0:
                     _append_premining_record(state['record_file'], '')
                     _append_premining_record(state['record_file'], 'Final summary')
+                    _append_premining_record(state['record_file'],
+                                             f"warmup_rejections={state['rejections']}")
                     _append_premining_record(
                         state['record_file'],
                         f"successful_attacks={state['successes']}"
@@ -710,6 +758,7 @@ def premining_double_spending_attack(parameter_sets: list[dict], *,
             'successes': state['successes'],
             'failures': state['failures'],
             'errors': state['errors'],
+            'warmup_rejections': state['rejections'],
             'success_rate': (
                 state['successes'] / (state['successes'] + state['failures'])
                 if state['successes'] + state['failures'] else 0.0
@@ -757,7 +806,8 @@ if __name__ == '__main__':
 under different network conditions. Security evaluation of blockchain systems \
 could be performed with attackers designed in the simulator'
     parser = argparse.ArgumentParser(description=program_description)
-    parser.add_argument('--config', '-c', help='The path to the config file.', type=str, default='system_config.ini')
+    parser.add_argument('--config', '-c', help='The path to the config file.', type=str,
+                        default=str(Path(__file__).resolve().with_name('system_config.ini')))
     # EnvironmentSettings
     env_setting = parser.add_argument_group('EnvironmentSettings','Settings for Environment')
     env_setting.add_argument('--process_bar_type', help='Set the style of process bar: round/height',type=str)
@@ -879,22 +929,15 @@ could be performed with attackers designed in the simulator'
         main(**case_args)
         raise SystemExit(0)
 
-    direct_test = PREMINING_DOUBLE_SPENDING_TEST
-    if direct_test.get('enabled', False):
-        summaries = premining_double_spending_attack(
-            direct_test.get('parameter_sets', []),
-            max_workers=direct_test.get('max_workers', 1),
-            output_dir=direct_test.get(
-                'output_dir', 'Results/premining_double_spending'
-            ),
-            default_config=direct_test.get('config', 'system_config.ini'),
-            defaults=direct_test.get('defaults', {}),
-            keep_run_results=bool(
-                direct_test.get('keep_run_results', False)
-            ),
-        )
-        print(json.dumps(summaries, ensure_ascii=False, indent=2))
-        raise SystemExit(0)
+    if len(sys.argv) == 1:
+        os.chdir(Path(__file__).resolve().parent)
+        summaries = run_ini_batch(args['config'])
+        if summaries is not None:
+            print(json.dumps(summaries, ensure_ascii=False, indent=2))
+            raise SystemExit(0)
+        args['_single_default'] = True
+        args['no_save_results'] = True
+        args['result_summary'] = 'latest.json'
 
     if args.get('premining_test_config'):
         batch_path = Path(args['premining_test_config']).resolve()
@@ -944,5 +987,7 @@ could be performed with attackers designed in the simulator'
         if args.get(key) is not None:
             args['attack_arg'][key] = args.get(key)
 
-    main(**args)
+    stats = main(**args)
+    if len(sys.argv) == 1:
+        print('Success:', stats.get('attack_success'), 'Failure:', stats.get('attack_fail'))
     # experiment(trail_num=50, **args)
